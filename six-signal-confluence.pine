@@ -1,0 +1,218 @@
+//@version=6
+indicator("六脉神剑 — Six-Signal Confluence", shorttitle="六脉神剑", overlay=false)
+
+// 六脉神剑 is a family of confluence indicators rather than one standard formula.
+// This implementation follows a commonly circulated structure:
+// MACD + KDJ + RSI + LWR + BBI + ZLMM/MTM.
+// It uses no future-looking values. Signals can still change before a live candle closes.
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inputs
+// ─────────────────────────────────────────────────────────────────────────────
+groupSignal = "Composite signal"
+entryMin        = input.int(6, "Bullish signals required for entry", minval=1, maxval=6, group=groupSignal)
+exitMax         = input.int(3, "Exit when bullish signals fall to", minval=0, maxval=5, group=groupSignal)
+confirmedOnly   = input.bool(true, "Confirm signals only at candle close", tooltip="Also freezes the six sword markers and dashboard to their last confirmed state during a live, unclosed candle, so they no longer flicker ahead of the composite entry/exit signal.", group=groupSignal)
+showBackground  = input.bool(true, "Shade active holding period", group=groupSignal)
+showScore       = input.bool(false, "Show bullish-count columns", group=groupSignal)
+showDashboard   = input.bool(true, "Show status table", group=groupSignal)
+
+groupMacd = "1 — MACD"
+macdFast   = input.int(8, "Fast EMA", minval=1, group=groupMacd)
+macdSlow   = input.int(13, "Slow EMA", minval=2, group=groupMacd)
+macdSignal = input.int(5, "Signal EMA", minval=1, group=groupMacd)
+
+groupKdj = "2 — KDJ"
+kdjLength = input.int(8, "Lookback", minval=2, group=groupKdj)
+kdjSmooth = input.int(3, "K/D smoothing", minval=2, group=groupKdj)
+
+groupRsi = "3 — RSI"
+rsiFast = input.int(5, "Fast RSI", minval=2, tooltip="Keep Fast RSI below Slow RSI — the composite treats fast-above-slow as bullish; reversing the order inverts this sword's signal.", group=groupRsi)
+rsiSlow = input.int(13, "Slow RSI", minval=3, group=groupRsi)
+
+groupLwr = "4 — LWR"
+lwrLength = input.int(13, "Lookback", minval=2, group=groupLwr)
+lwrSmooth = input.int(3, "LWR smoothing", minval=2, group=groupLwr)
+
+groupBbi = "5 — BBI"
+bbi1 = input.int(3, "MA 1", minval=1, group=groupBbi)
+bbi2 = input.int(6, "MA 2", minval=2, group=groupBbi)
+bbi3 = input.int(12, "MA 3", minval=3, group=groupBbi)
+bbi4 = input.int(24, "MA 4", minval=4, group=groupBbi)
+
+groupZlmm = "6 — ZLMM / MTM"
+zlmmFast1 = input.int(5, "Fast momentum EMA 1", minval=1, tooltip="A TSI-style (double-smoothed momentum) approximation of ZLMM, not the price-based 主力线 formula some platforms use. Keep the fast pair below the slow pair.", group=groupZlmm)
+zlmmFast2 = input.int(3, "Fast momentum EMA 2", minval=1, group=groupZlmm)
+zlmmSlow1 = input.int(13, "Slow momentum EMA 1", minval=2, group=groupZlmm)
+zlmmSlow2 = input.int(8, "Slow momentum EMA 2", minval=2, group=groupZlmm)
+
+groupVisual = "Colours"
+bullColour    = input.color(color.rgb(220, 38, 38), "Bullish sword", group=groupVisual)
+bearColour    = input.color(color.rgb(22, 163, 74), "Bearish sword", group=groupVisual)
+entryColour   = input.color(color.rgb(250, 204, 21), "Entry signal", group=groupVisual)
+holdingColour = input.color(color.rgb(217, 70, 239), "Holding-period shade", group=groupVisual)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// Chinese-market SMA(X, N, M): Y = (M × X + (N - M) × prior Y) / N.
+// Each written function call maintains its own history in Pine.
+// ─────────────────────────────────────────────────────────────────────────────
+f_cn_sma(float source, int length, int weight) =>
+    float value = na
+    value := na(value[1]) ? source : (weight * source + (length - weight) * value[1]) / length
+
+f_safe_div(float numerator, float denominator) =>
+    denominator == 0.0 ? 0.0 : numerator / denominator
+
+f_state_text(bool bullish) =>
+    bullish ? "Bullish" : "Bearish"
+
+f_state_colour(bool bullish) =>
+    bullish ? bullColour : bearColour
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. MACD: EMA(8) - EMA(13) above its EMA(5)
+// ─────────────────────────────────────────────────────────────────────────────
+macdDiff = ta.ema(close, macdFast) - ta.ema(close, macdSlow)
+macdDea  = ta.ema(macdDiff, macdSignal)
+macdBull = macdDiff > macdDea
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. KDJ: Chinese SMA-smoothed RSV, with K above D
+// ─────────────────────────────────────────────────────────────────────────────
+kdjLow   = ta.lowest(low, kdjLength)
+kdjHigh  = ta.highest(high, kdjLength)
+kdjRsv   = 100.0 * f_safe_div(close - kdjLow, kdjHigh - kdjLow)
+kdjK     = f_cn_sma(kdjRsv, kdjSmooth, 1)
+kdjD     = f_cn_sma(kdjK, kdjSmooth, 1)
+kdjBull  = kdjK > kdjD
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. RSI: fast Chinese-style RSI above slow Chinese-style RSI
+// ─────────────────────────────────────────────────────────────────────────────
+chg = ta.change(close)
+rsiGainFast = f_cn_sma(math.max(chg, 0.0), rsiFast, 1)
+rsiMoveFast = f_cn_sma(math.abs(chg), rsiFast, 1)
+rsiGainSlow = f_cn_sma(math.max(chg, 0.0), rsiSlow, 1)
+rsiMoveSlow = f_cn_sma(math.abs(chg), rsiSlow, 1)
+rsiValueFast = 100.0 * f_safe_div(rsiGainFast, rsiMoveFast)
+rsiValueSlow = 100.0 * f_safe_div(rsiGainSlow, rsiMoveSlow)
+rsiBull      = rsiValueFast > rsiValueSlow
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. LWR: double-smoothed negative Williams range, fast line above slow line
+// ─────────────────────────────────────────────────────────────────────────────
+lwrLow   = ta.lowest(low, lwrLength)
+lwrHigh  = ta.highest(high, lwrLength)
+lwrRaw   = -100.0 * f_safe_div(lwrHigh - close, lwrHigh - lwrLow)
+lwr1     = f_cn_sma(lwrRaw, lwrSmooth, 1)
+lwr2     = f_cn_sma(lwr1, lwrSmooth, 1)
+lwrBull  = lwr1 > lwr2
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. BBI: price above average of four moving averages
+// ─────────────────────────────────────────────────────────────────────────────
+bbi     = (ta.sma(close, bbi1) + ta.sma(close, bbi2) + ta.sma(close, bbi3) + ta.sma(close, bbi4)) / 4.0
+bbiBull = close > bbi
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6. ZLMM/MTM: normalised double-EMA momentum, fast line above slow line
+// ─────────────────────────────────────────────────────────────────────────────
+zlmmFastNum  = ta.ema(ta.ema(chg, zlmmFast1), zlmmFast2)
+zlmmFastDen  = ta.ema(ta.ema(math.abs(chg), zlmmFast1), zlmmFast2)
+zlmmSlowNum  = ta.ema(ta.ema(chg, zlmmSlow1), zlmmSlow2)
+zlmmSlowDen  = ta.ema(ta.ema(math.abs(chg), zlmmSlow1), zlmmSlow2)
+zlmmFast     = 100.0 * f_safe_div(zlmmFastNum, zlmmFastDen)
+zlmmSlow     = 100.0 * f_safe_div(zlmmSlowNum, zlmmSlowDen)
+zlmmBull     = zlmmFast > zlmmSlow
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Composite state machine
+// ─────────────────────────────────────────────────────────────────────────────
+bullCount = (macdBull ? 1 : 0) + (kdjBull ? 1 : 0) + (rsiBull ? 1 : 0) +
+            (lwrBull ? 1 : 0) + (bbiBull ? 1 : 0) + (zlmmBull ? 1 : 0)
+
+ready     = not na(bbi) and not na(zlmmSlow) and not na(kdjD) and not na(rsiValueSlow) and not na(lwr2)
+confirmed = not confirmedOnly or barstate.isconfirmed
+
+var bool holding = false
+bool entrySignal = false
+bool exitSignal  = false
+
+if ready and confirmed
+    if not holding and bullCount >= entryMin
+        entrySignal := true
+        holding := true
+    else if holding and bullCount <= exitMax
+        exitSignal := true
+        holding := false
+
+// Display state for the six sword markers and dashboard: on an unclosed
+// real-time bar with confirmedOnly on, freeze each sword at its last
+// confirmed reading instead of the flickering live value, matching how
+// the composite entry/exit signal already behaves.
+dispMacdBull = confirmed ? macdBull : macdBull[1]
+dispKdjBull  = confirmed ? kdjBull  : kdjBull[1]
+dispRsiBull  = confirmed ? rsiBull  : rsiBull[1]
+dispLwrBull  = confirmed ? lwrBull  : lwrBull[1]
+dispBbiBull  = confirmed ? bbiBull  : bbiBull[1]
+dispZlmmBull = confirmed ? zlmmBull : zlmmBull[1]
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Six-sword display. Traditional Chinese-market convention is red = bullish,
+// green = bearish. Colours can be changed above.
+// ─────────────────────────────────────────────────────────────────────────────
+hline(1, "MACD row", color=color.new(color.gray, 88))
+hline(2, "KDJ row",  color=color.new(color.gray, 88))
+hline(3, "RSI row",  color=color.new(color.gray, 88))
+hline(4, "LWR row",  color=color.new(color.gray, 88))
+hline(5, "BBI row",  color=color.new(color.gray, 88))
+hline(6, "ZLMM row", color=color.new(color.gray, 88))
+hline(7, "Entry row", color=color.new(color.gray, 82))
+
+plotshape(dispMacdBull ? 1 : na, "MACD bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispMacdBull ? 1 : na, "MACD bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+plotshape(dispKdjBull ? 2 : na, "KDJ bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispKdjBull ? 2 : na, "KDJ bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+plotshape(dispRsiBull ? 3 : na, "RSI bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispRsiBull ? 3 : na, "RSI bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+plotshape(dispLwrBull ? 4 : na, "LWR bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispLwrBull ? 4 : na, "LWR bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+plotshape(dispBbiBull ? 5 : na, "BBI bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispBbiBull ? 5 : na, "BBI bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+plotshape(dispZlmmBull ? 6 : na, "ZLMM bullish", shape.triangleup, location.absolute, bullColour, size=size.tiny)
+plotshape(not dispZlmmBull ? 6 : na, "ZLMM bearish", shape.triangledown, location.absolute, bearColour, size=size.tiny)
+
+plotshape(entrySignal ? 7 : na, "Composite entry", shape.triangleup, location.absolute, entryColour, size=size.small, text="BUY", textcolor=color.black)
+plotshape(exitSignal ? 0.35 : na, "Composite exit", shape.triangledown, location.absolute, bearColour, size=size.small, text="EXIT", textcolor=color.white)
+
+scoreColour = bullCount >= entryMin ? bullColour : bullCount <= exitMax ? bearColour : color.orange
+plot(showScore ? bullCount : na, "Bullish count", scoreColour, 2, plot.style_columns)
+bgcolor(showBackground and holding ? color.new(holdingColour, 88) : na, title="Holding period")
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Dashboard
+// ─────────────────────────────────────────────────────────────────────────────
+var table dashboard = table.new(position.top_right, 2, 8, border_width=1)
+
+if barstate.islast and showDashboard
+    table.cell(dashboard, 0, 0, "Sword", text_color=color.white, bgcolor=color.rgb(31, 41, 55))
+    table.cell(dashboard, 1, 0, "State", text_color=color.white, bgcolor=color.rgb(31, 41, 55))
+    table.cell(dashboard, 0, 1, "MACD")
+    table.cell(dashboard, 1, 1, f_state_text(dispMacdBull), text_color=f_state_colour(dispMacdBull))
+    table.cell(dashboard, 0, 2, "KDJ")
+    table.cell(dashboard, 1, 2, f_state_text(dispKdjBull), text_color=f_state_colour(dispKdjBull))
+    table.cell(dashboard, 0, 3, "RSI")
+    table.cell(dashboard, 1, 3, f_state_text(dispRsiBull), text_color=f_state_colour(dispRsiBull))
+    table.cell(dashboard, 0, 4, "LWR")
+    table.cell(dashboard, 1, 4, f_state_text(dispLwrBull), text_color=f_state_colour(dispLwrBull))
+    table.cell(dashboard, 0, 5, "BBI")
+    table.cell(dashboard, 1, 5, f_state_text(dispBbiBull), text_color=f_state_colour(dispBbiBull))
+    table.cell(dashboard, 0, 6, "ZLMM")
+    table.cell(dashboard, 1, 6, f_state_text(dispZlmmBull), text_color=f_state_colour(dispZlmmBull))
+    table.cell(dashboard, 0, 7, "Score / Position", text_color=color.white, bgcolor=color.rgb(31, 41, 55))
+    table.cell(dashboard, 1, 7, str.tostring(bullCount) + "/6 · " + (holding ? "HOLD" : "WAIT"), text_color=holding ? entryColour : color.white, bgcolor=color.rgb(31, 41, 55))
+
+// Create TradingView alerts from Indicator → Create Alert → Condition.
+alertcondition(entrySignal, title="六脉神剑 Entry", message="六脉神剑 ENTRY on {{ticker}} · {{interval}} · close {{close}}")
+alertcondition(exitSignal, title="六脉神剑 Exit", message="六脉神剑 EXIT on {{ticker}} · {{interval}} · close {{close}}")
